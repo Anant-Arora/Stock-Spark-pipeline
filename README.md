@@ -1,8 +1,8 @@
 <div align="center">
 
-# Market bars · Structured Streaming
+# Market data engineering · Spark Structured Streaming
 
-Replay a five-event fixture locally, then switch the same validation logic to Kafka.
+Trace raw events through schema checks, event-time deduplication, quarantine and daily Parquet aggregates.
 
 ![PySpark 3.5.6](https://img.shields.io/badge/PySpark%203.5.6-103350?style=flat-square) ![Kafka](https://img.shields.io/badge/Kafka-007F83?style=flat-square) ![Parquet](https://img.shields.io/badge/Parquet-4656A0?style=flat-square) ![SQL Server](https://img.shields.io/badge/SQL%20Server-30566A?style=flat-square)
 
@@ -10,11 +10,49 @@ Replay a five-event fixture locally, then switch the same validation logic to Ka
 
 [Quick start](#quick-start) · [Data contract](#data-contract) · [Live input](#live-input) · [Operations](#operations)
 
+![Local quality report from the 2,560-event replay](docs/replay.png)
+
+## Reproduce the audit
+
+Install the [local requirements](#quick-start) first. Run the following from the project root with a new output directory. The generator creates a deterministic synthetic file and refuses to overwrite it. Skip the first line on subsequent runs.
+
+```bash
+python generate.py
+spark-submit --master 'local[2]' --conf spark.sql.shuffle.partitions=2 pipeline.py --input generated --root warehouse/audit --once --audit
+python report.py warehouse/audit
+```
+
+Open `warehouse/audit/report.html` in a browser. The report reads only aggregate counts from `quality.json` and has no external dependencies.
+
+| Stage | Local result | Artifact |
+|---|---:|---|
+| Bronze · raw lines with source paths | 2,560 | `bronze/` |
+| Quarantine · invalid range or negative volume | 20 + 20 | `rejected/` |
+| Silver · unique accepted bars | 2,400 | `bars/day=…/` |
+| Duplicate or late residual | 120 | `quality.json` |
+| Gold · four symbols over five days | 20 | `daily/` |
+
+The residual is input minus accepted and rejected rows. The fixture deliberately repeats 120 events. On other inputs this calculation cannot separate duplicates from watermark drops. These counts describe correctness on the fixture, with no throughput claim.
+
+### Publication rules
+
+The audit runs on a bounded local directory with no concurrent writers. Each source query has its own checkpoint. Use a fresh root when changing data sources or switching between audited and regular jobs. The gate requires input, a nonnegative residual, unique accepted timestamps within each symbol-day and a rejection share at or below the threshold. The default is 5%.
+
+A failed gate exits with an error after writing the audit JSON. Previously published daily files can remain, so check the exit code before reading them. The five-line smoke fixture deliberately fails at 5%. To exercise the passing boundary, add `--max-reject-rate 0.4` when auditing that fixture.
+
+Daily open and close follow event timestamps. High and low use extrema. Total volume weights the closing prices, with a null result for zero total volume. Daily output is rebuilt from accepted history on each passing audit.
+
 ## Architecture
 
 ```mermaid
 flowchart LR
   A[JSONL replay] --> C[Parse and validate]
+  A -->|local audit| J[Bronze archive]
+  J --> K[Quality gate]
+  D --> K
+  G --> K
+  K -->|pass| L[Daily aggregates]
+  K --> M[JSON and HTML report]
   B[Kafka] --> C
   C -->|invalid| D[Quarantine Parquet]
   C -->|valid| E[30 min watermark]
@@ -56,7 +94,7 @@ The test runs two passes against one temporary checkpoint root and checks both o
 | open, high, low, close | Decimal(20,6) | Positive low, with open and close inside the range |
 | volume | Long | Nonnegative integer |
 
-Each rejected row keeps its raw input and first rejection reason. Two independent queries read the source, so monitor both checkpoints. The first accepted bar wins for a symbol and timestamp. Late records beyond the watermark can be dropped, and upstream corrections require a separate backfill.
+Each rejected row keeps its raw input and first rejection reason. Two standard queries and an optional bronze query read the source, so monitor both checkpoints. The first accepted bar wins for a symbol and timestamp. Late records beyond the watermark can be dropped, and upstream corrections require a separate backfill.
 
 ## Live input
 
@@ -84,10 +122,25 @@ Supply a compatible Microsoft JDBC driver via `--jars` before the script name. I
 | Driver or connector unavailable | Match Spark, Scala and JDBC artifacts to the runtime. |
 | Changing source or sink | Use a separate root with durable shared storage on a cluster. |
 
+## Verification and container
+
+```bash
+python test_pipeline.py
+python test_audit.py
+docker build -t replay .
+docker run --rm replay
+```
+
+The restart test reuses checkpoints. The audit test exercises both threshold outcomes, daily price ordering, volume aggregation and zero-volume handling. The container defaults to the local five-line audit and prints its JSON. [GitHub Actions](.github/workflows/checks.yml) defines both tests and a container smoke run.
+
 ## Repository map
 
 | Path | Responsibility |
 |---|---|
+| [generate.py](generate.py) | Deterministic four-symbol workload with invalid and repeated messages |
+| [insights.py](insights.py) | Quality gate, reconciliation and daily rollups |
+| [report.py](report.py) | Standalone HTML report |
+| [test_audit.py](test_audit.py) | Gate and aggregation integration checks |
 | [pipeline.py](pipeline.py) | Sources, validation, stateful processing and sinks |
 | [producer.py](producer.py) | Bounded Kafka publisher |
 | [sample/bars.jsonl](sample/bars.jsonl) · [test_pipeline.py](test_pipeline.py) | Synthetic replay and restart checks |

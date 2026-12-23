@@ -2,6 +2,7 @@
 import argparse
 import os
 
+from insights import publish
 from pyspark.sql import SparkSession, functions as F
 
 SCHEMA = """symbol STRING, timestamp STRING, open DECIMAL(20,6),
@@ -24,13 +25,13 @@ def classify(source):
 
 def run(spark, args):
     if args.input:
-        source = spark.readStream.text(args.input)
+        source = spark.readStream.text(args.input).withColumn("origin", F.input_file_name())
     else:
         source = (spark.readStream.format("kafka")
                   .option("kafka.bootstrap.servers", os.getenv("BROKERS", "localhost:9092"))
                   .option("subscribe", os.getenv("TOPIC", "stock-data"))
                   .option("startingOffsets", "earliest").load()
-                  .selectExpr("CAST(value AS STRING) AS value"))
+                  .selectExpr("CAST(value AS STRING) AS value", "topic", "partition", "offset"))
     rows = classify(source)
     valid = (rows.filter("reason IS NULL").drop("reason", "value")
              .withWatermark("event_time", "30 minutes")
@@ -39,7 +40,10 @@ def run(spark, args):
     rejected = rows.filter("reason IS NOT NULL").select("value", "reason")
     active = []
     try:
-        for name, frame in [("rejected", rejected), ("bars", valid)]:
+        streams = [("rejected", rejected), ("bars", valid)]
+        if getattr(args, "audit", False):
+            streams.insert(0, ("bronze", source))
+        for name, frame in streams:
             writer = (frame.writeStream.queryName(name).outputMode("append")
                       .option("checkpointLocation", f"{args.root}/checkpoints/{name}"))
             if args.once:
@@ -77,13 +81,21 @@ def main():
     parser.add_argument("--root", default="warehouse")
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--jdbc", action="store_true")
+    parser.add_argument("--audit", action="store_true", help="Local bounded replay with bronze and daily outputs")
+    parser.add_argument("--max-reject-rate", type=float, default=0.05)
     args = parser.parse_args()
+    if not 0 <= args.max_reject_rate <= 1:
+        parser.error("Rejection threshold must be between 0 and 1")
+    if args.audit and (not args.input or not args.once or args.jdbc or "://" in args.root):
+        parser.error("--audit requires local --input, --root and --once without JDBC")
     if args.jdbc and not all(os.getenv(k) for k in ("JDBC_URL", "JDBC_USER", "JDBC_PASSWORD")):
         parser.error("Set JDBC_URL, JDBC_USER and JDBC_PASSWORD")
     spark = (SparkSession.builder.appName("MarketBars")
              .config("spark.sql.session.timeZone", "UTC").getOrCreate())
     try:
         run(spark, args)
+        if args.audit and not publish(spark, args.root, args.max_reject_rate)["passed"]:
+            raise SystemExit("Quality gate failed. Inspect quality.json before using daily data.")
     finally:
         spark.stop()
 
