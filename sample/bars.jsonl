@@ -1,0 +1,5 @@
+{"symbol":"DEMO","timestamp":"2026-01-02T10:00:00Z","open":10,"low":9,"high":12,"close":11,"volume":45}
+{"symbol":"DEMO","timestamp":"2026-01-02T10:00:00Z","open":10,"low":9,"high":12,"close":11,"volume":45}
+{"symbol":"DEMO","timestamp":"2026-01-02T10:02:00Z","open":11,"low":10,"high":14,"close":13,"volume":15}
+{"symbol":"DEMO","timestamp":"2026-01-02T10:04:00Z","open":11,"low":13,"high":14,"close":12,"volume":10}
+{"symbol":"DEMO","timestamp":"invalid","volume":1}

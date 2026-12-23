@@ -1,29 +1,35 @@
+"""Publish a bounded snapshot. Run periodically for incremental ingestion."""
+import argparse
+import json
+import os
+import re
 
 from kafka import KafkaProducer
 import yfinance as yf
-import json
-import time
 
 
-producer = KafkaProducer(
-    bootstrap_servers='34.56.9.91:9092',
-    value_serializer=lambda v: json.dumps(v).encode('utf-8')
-)
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--symbol", default="GOOG")
+    args = parser.parse_args()
+    symbol = args.symbol.upper()
+    if not re.fullmatch(r"[A-Z0-9.^_-]{1,20}", symbol):
+        parser.error("Invalid symbol")
+    data = yf.Ticker(symbol).history(period="1d", interval="2m", auto_adjust=False)
+    if data.empty:
+        raise SystemExit("No bars returned")
+    producer = KafkaProducer(bootstrap_servers=os.getenv("BROKERS", "localhost:9092").split(","),
+                             acks="all", retries=3)
+    try:
+        for stamp, row in data.dropna(subset=["Open", "High", "Low", "Close", "Volume"]).iterrows():
+            event = dict(symbol=symbol, timestamp=stamp.tz_convert("UTC").isoformat(),
+                         volume=int(row.Volume))
+            event.update({k.lower(): float(row[k]) for k in ("Open", "High", "Low", "Close")})
+            producer.send(os.getenv("TOPIC", "stock-data"), key=symbol.encode(),
+                          value=json.dumps(event, allow_nan=False).encode()).get(timeout=30)
+    finally:
+        producer.close()
 
-while True:
-  
-    data = yf.download(tickers='GOOG', period='1mo', interval='2m')
 
-    for timestamp, row in data.iterrows():
-        message = {
-            'timestamp': str(timestamp),
-            'open': float(row['Open']),
-            'high': float(row['High']),
-            'low': float(row['Low']),
-            'close': float(row['Close']),
-            'volume': int(row['Volume'])
-        }
-        producer.send('stock-data', value=message)
-        print("Sent:", message)
-
-    time.sleep(120)
+if __name__ == "__main__":
+    main()

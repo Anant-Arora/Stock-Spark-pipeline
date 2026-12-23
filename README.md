@@ -1,79 +1,102 @@
-#  Real-Time Stock Market Insights Pipeline (Simulated HFT) Phase 2
+<div align="center">
 
-This project is a continuation of an earlier phase where the Kafka server and basic producer-consumer setup were implemented for streaming stock market data. In this second phase, we extend the pipeline by integrating Apache Spark Structured Streaming for real-time processing and persisting the transformed data into a SQL Server database.
+# Market bars · Structured Streaming
 
-The overall goal is to build a robust, scalable data pipeline that ingests live stock market data, processes it with minimal latency, and stores it for further analytics and visualization.
+Replay a five-event fixture locally, then switch the same validation logic to Kafka.
 
----
+![PySpark 3.5.6](https://img.shields.io/badge/PySpark%203.5.6-103350?style=flat-square) ![Kafka](https://img.shields.io/badge/Kafka-007F83?style=flat-square) ![Parquet](https://img.shields.io/badge/Parquet-4656A0?style=flat-square) ![SQL Server](https://img.shields.io/badge/SQL%20Server-30566A?style=flat-square)
 
-##  About the Project
+</div>
 
-This project demonstrates how to build a robust real-time streaming pipeline for stock market data. It fetches live data using the Yahoo Finance API, streams it via Apache Kafka, processes and transforms the data using Spark Structured Streaming, and writes it to a SQL Server database for analytics and visualization.
+[Quick start](#quick-start) · [Data contract](#data-contract) · [Live input](#live-input) · [Operations](#operations)
 
-The entire setup is built from scratch using virtual machines and Dataproc clusters on GCP..
+## Architecture
 
----
+```mermaid
+flowchart LR
+  A[JSONL replay] --> C[Parse and validate]
+  B[Kafka] --> C
+  C -->|invalid| D[Quarantine Parquet]
+  C -->|valid| E[30 min watermark]
+  E --> F[Deduplicate symbol + time]
+  F --> G[Daily Parquet]
+  F -->|optional instead| H[JDBC staging]
+  G --> I[Spark SQL]
+```
 
-## Tech Stack
+## Quick start
 
-- **Data Ingestion**: Yahoo Finance API
-- **Streaming Platform**: Apache Kafka (with Zookeeper)
-- **Data Processing**: Apache Spark Structured Streaming
-- **Data Storage**: Microsoft SQL Server (remote)
-- **Cloud Infrastructure**: Google Cloud Platform (GCP)
-  - Compute Engine VMs
-  - Dataproc (for running Spark jobs)
-  - Cloud NAT (for internet access on internal nodes)
-  - Cloud Storage (for file and notebook handling)
-- **Languages**: Python (Kafka Producer & Spark Consumer)
+Use Python 3.11 or 3.12 and a local Java installation. Run from the repository root in a POSIX shell. The fixture needs no cloud account.
 
----
+```bash
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+spark-submit --master 'local[2]' --conf spark.sql.shuffle.partitions=2 pipeline.py --input sample --once
+spark-sql -f summary.sql
+python test_pipeline.py
+```
 
-##  Architecture
+| Input | Valid bars | Rejected | Duplicate | Volume | Volume-weighted close |
+|---:|---:|---:|---:|---:|---:|
+| 5 | 2 | 2 | 1 | 60 | 11.5000 |
 
-![ChatGPT Image May 29, 2025, 03_38_44 PM](https://github.com/user-attachments/assets/9fb2b9bc-ab41-4b02-b4a0-4b7d0f6c6ff1)
+The test runs two passes against one temporary checkpoint root and checks both output counts and rejection reasons. The SQL query weights each bar's closing price by volume. Individual trade prices are unavailable.
 
----
+## Data contract
 
-##  Use Cases
+```json
+{"symbol":"DEMO","timestamp":"2026-01-02T10:00:00Z","open":10,"low":9,"high":12,"close":11,"volume":45}
+```
 
-- Simulate a **High-Frequency Trading (HFT)** data pipeline.
-- Build real-time **dashboards or alerts** based on market movements.
-- Serve as a **template** for real-time analytics pipelines in fintech or IoT.
-- Educational tool for learning real-time data engineering on cloud infrastructure.
+| Field | Storage | Rule |
+|---|---|---|
+| symbol | String | 1–20 uppercase ticker characters, digits or . ^ _ - |
+| timestamp | UTC timestamp | Send ISO 8601 with an offset. Unparseable timestamps go to quarantine. |
+| open, high, low, close | Decimal(20,6) | Positive low, with open and close inside the range |
+| volume | Long | Nonnegative integer |
 
----
+Each rejected row keeps its raw input and first rejection reason. Two independent queries read the source, so monitor both checkpoints. The first accepted bar wins for a symbol and timestamp. Late records beyond the watermark can be dropped, and upstream corrections require a separate backfill.
 
-##  What Could Be Better
+## Live input
 
-Due to GCP's **free-tier limitations**, the following constraints were intentionally applied:
+Create a Kafka topic named `stock-data` on your own broker. Install the extra dependencies, then run the producer and streaming job from the same environment.
 
-- A **single-node Dataproc cluster** was used to reduce costs.
-- The **producer script includes sleep intervals** to reduce load and API calls.
-- **Only internal IPs** were used initially, requiring extra NAT and networking configuration for internet access.
-- **Limited data volume** was processed — for a full-scale pipeline, larger and more resilient cluster setups are recommended.
+```bash
+python -m pip install -r requirements-live.txt
+export BROKERS=localhost:9092 TOPIC=stock-data
+python producer.py --symbol GOOG
+spark-submit --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.6 pipeline.py --root warehouse/live
+```
 
-Despite these, the project remains fully functional and scalable with minor adjustments.
+The producer publishes one day of two-minute bars per invocation. Repeated snapshots overlap. New Kafka checkpoints start at the earliest retained offset. Add `--once` to drain available data and exit. The [previous Kafka lab](https://github.com/Anant-Arora/Kafka-Stocks-Market-Pipeline) has a different payload and topic.
 
----
+### SQL Server staging
 
-##  Known Limitations / Cons
+Supply a compatible Microsoft JDBC driver via `--jars` before the script name. Inject `JDBC_URL`, `JDBC_USER` and `JDBC_PASSWORD` through the runtime. Use a TLS-verified connection. Pass `--jdbc --root warehouse/sql` after the script name. The accepted stream appends to `dbo.stock_data_stage` with a batch ID. Quarantine remains in Parquet. Retries can repeat JDBC writes. Deduplicate on symbol and event time before publishing downstream tables.
 
-- **Single Zookeeper & Kafka node** — No replication or fault tolerance.
-- **Manual configuration** of internal/external IPs and NAT was required for component communication.
-- **Producer failure tolerance** not implemented — a crash in producer halts ingestion.
-- **Lack of monitoring tools** like Prometheus, Grafana, or alerting mechanisms.
-- **No automated deployment** — setup and configuration is manual.
+## Operations
 
----
+| Symptom | Check |
+|---|---|
+| Empty second replay | Checkpoints retain file progress. Choose a fresh root for an independent run. |
+| Missing bars | Inspect rejected rows, event-time watermark and source offsets. |
+| Driver or connector unavailable | Match Spark, Scala and JDBC artifacts to the runtime. |
+| Changing source or sink | Use a separate root with durable shared storage on a cluster. |
 
-##  Contributing
+## Repository map
 
-Contributions are welcome! Feel free to fork the repo and submit pull requests for improvements or extensions — especially for:
-- Adding Prometheus/Grafana monitoring
-- CI/CD setup
-- Dockerized or Terraform-based deployment
+| Path | Responsibility |
+|---|---|
+| [pipeline.py](pipeline.py) | Sources, validation, stateful processing and sinks |
+| [producer.py](producer.py) | Bounded Kafka publisher |
+| [sample/bars.jsonl](sample/bars.jsonl) · [test_pipeline.py](test_pipeline.py) | Synthetic replay and restart checks |
+| [summary.sql](summary.sql) | Daily aggregation |
+| requirements.txt · requirements-live.txt | Local and publisher dependencies |
+| Spark Integration.py · consumer.py.py | Legacy entry points forwarding to the shared job |
 
----
+<details><summary>Original cloud architecture · historical reference</summary>
 
+![Original deployment diagram](https://github.com/user-attachments/assets/9fb2b9bc-ab41-4b02-b4a0-4b7d0f6c6ff1)
 
+</details>
