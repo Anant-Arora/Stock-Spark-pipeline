@@ -35,7 +35,10 @@ p{{border-top:1px solid #304258;padding-top:12px;margin-bottom:0}}section{{align
 <div>{bar}</div><section>{cards}</section><br><section>
 <article><h2>Rejection breakdown</h2>{reasons}</article>
 <article><h2>Publication gate</h2><p>Rejected share <strong>{data['rejection_rate']:.2%}</strong></p>
-<p>Maximum allowed <strong>{data['threshold']:.2%}</strong></p></article></section></main></html>"""
+<p>Maximum allowed <strong>{data['threshold']:.2%}</strong></p></article></section><br><article><h2>Event integrity</h2>
+<p>Long gaps <strong>{data.get('gaps','—')}</strong></p>
+<p>Irregular intervals <strong>{data.get('irregular','—')}</strong></p>
+<p>Volume outliers <strong>{data.get('volume_outliers','—')}</strong></p></article></main></html>"""
 
 
 if __name__ == "__main__":

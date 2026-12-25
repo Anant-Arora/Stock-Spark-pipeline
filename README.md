@@ -34,9 +34,20 @@ Open `warehouse/audit/report.html` in a browser. The report reads only aggregate
 
 The residual is input minus accepted and rejected rows. The fixture deliberately repeats 120 events. On other inputs this calculation cannot separate duplicates from watermark drops. These counts describe correctness on the fixture, with no throughput claim.
 
+### Event-time monitoring
+
+[Windowed telemetry](telemetry.py) partitions by symbol and UTC day. Lag measures interval length and a preceding-only 30-bar window estimates volume mean and sample deviation. After ten earlier bars, a deviation beyond four standard deviations increments a diagnostic counter. These are review flags, with no automatic deletion.
+
+```bash
+spark-submit --master 'local[2]' --conf spark.sql.shuffle.partitions=2 pipeline.py --input sample --root warehouse/check-spacing --once --audit --cadence 120 --max-gaps 0 --max-reject-rate 0.4
+python report.py warehouse/check-spacing
+```
+
+The sample has two valid bars 120 seconds apart. At a 60-second cadence the same pair creates one gap and fails a zero-gap budget. The default is 60 seconds with no gap limit. Gaps count long intervals, not inferred missing records. Irregular intervals include short spacings. Overnight boundaries are excluded. Daily Parquet adds gaps, irregular, longest_seconds and volume_outliers. The dashboard shows aggregate counters for new audits. Earlier screenshots predate this panel.
+
 ### Publication rules
 
-The audit runs on a bounded local directory with no concurrent writers. Each source query has its own checkpoint. Use a fresh root when changing data sources or switching between audited and regular jobs. The gate requires input, a nonnegative residual, unique accepted timestamps within each symbol-day and a rejection share at or below the threshold. The default is 5%.
+The audit runs on a bounded local directory with no concurrent writers. Each source query has its own checkpoint. Use a fresh root when changing data sources or switching between audited and regular jobs. The gate requires at least one accepted bar, a nonnegative residual, unique accepted timestamps within each symbol-day and a rejection share at or below the threshold. The default is 5%.
 
 A failed gate exits with an error after writing the audit JSON. Previously published daily files can remain, so check the exit code before reading them. The five-line smoke fixture deliberately fails at 5%. To exercise the passing boundary, add `--max-reject-rate 0.4` when auditing that fixture.
 

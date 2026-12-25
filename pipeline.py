@@ -83,7 +83,11 @@ def main():
     parser.add_argument("--jdbc", action="store_true")
     parser.add_argument("--audit", action="store_true", help="Local bounded replay with bronze and daily outputs")
     parser.add_argument("--max-reject-rate", type=float, default=0.05)
+    parser.add_argument("--cadence", type=int, default=60, help="Expected audit interval in seconds")
+    parser.add_argument("--max-gaps", type=int, help="Optional maximum gap count across the audit")
     args = parser.parse_args()
+    if args.cadence <= 0 or (args.max_gaps is not None and args.max_gaps < 0):
+        parser.error("Expected a positive cadence and nonnegative gap budget")
     if not 0 <= args.max_reject_rate <= 1:
         parser.error("Rejection threshold must be between 0 and 1")
     if args.audit and (not args.input or not args.once or args.jdbc or "://" in args.root):
@@ -94,7 +98,7 @@ def main():
              .config("spark.sql.session.timeZone", "UTC").getOrCreate())
     try:
         run(spark, args)
-        if args.audit and not publish(spark, args.root, args.max_reject_rate)["passed"]:
+        if args.audit and not publish(spark, args.root, args.max_reject_rate, args.cadence, args.max_gaps)["passed"]:
             raise SystemExit("Quality gate failed. Inspect quality.json before using daily data.")
     finally:
         spark.stop()

@@ -1,5 +1,6 @@
 """Batch projection over a closed replay. No raw payloads leave the data layer."""
 import json
+from telemetry import profile, rollup
 import os
 from pathlib import Path
 from pyspark.sql import functions as F
@@ -24,7 +25,7 @@ def read_layer(spark, root, name, schema):
     return spark.read.parquet(str(folder))
 
 
-def publish(spark, directory, limit):
+def publish(spark, directory, limit, cadence=60, max_gaps=None):
     root = Path(directory)
     bronze = read_layer(spark, root, "bronze", "value string")
     rejected = read_layer(spark, root, "rejected", "reason string")
@@ -33,22 +34,24 @@ def publish(spark, directory, limit):
     counts = {x.reason: x["count"] for x in rejected.groupBy("reason").count().collect()}
     total = bronze.count()
     bad = sum(counts.values())
-    summary = daily(bars).cache()
+    summary = daily(bars).join(rollup(profile(bars), cadence), ["symbol", "day"]).cache()
     try:
-        stats = summary.agg(F.sum("bars"), F.sum("times"), F.count("*")).first()
+        stats = summary.agg(F.sum("bars"), F.sum("times"), F.count("*"), F.sum("gaps"), F.sum("irregular"), F.sum("volume_outliers")).first()
         kept = stats[0] or 0
         residual = total - bad - kept
         rate = bad / total if total else 0
-        passed = total > 0 and residual >= 0 and stats[0] == stats[1] and rate <= limit
-        audit = dict(input_rows=total, accepted=kept, rejected=bad, reasons=counts,
+        gaps = stats[3] or 0
+        passed = kept > 0 and (max_gaps is None or gaps <= max_gaps) and residual >= 0 and stats[0] == stats[1] and rate <= limit
+        audit = dict(cadence_seconds=cadence, gaps=gaps, irregular=stats[4] or 0,
+                     max_gaps=max_gaps, volume_outliers=stats[5] or 0, input_rows=total, accepted=kept, rejected=bad, reasons=counts,
                      duplicate_or_late=residual, rejection_rate=rate, threshold=limit,
                      symbol_days=stats[2], passed=passed)
         root.mkdir(parents=True, exist_ok=True)
+        if passed:
+            summary.drop("times").write.mode("overwrite").parquet(str(root / "daily"))
         temp = root / "quality.tmp"
         temp.write_text(json.dumps(audit, indent=2) + "\n")
         os.replace(temp, root / "quality.json")
-        if passed:
-            summary.drop("times").write.mode("overwrite").parquet(str(root / "daily"))
         print(json.dumps(audit))
         return audit
     finally:
